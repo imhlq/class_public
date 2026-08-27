@@ -9,6 +9,14 @@
 #include "injection.h"
 #include "thermodynamics.h"
 
+/* Keep the most recently loaded redshift-dependent deposition table in memory.
+ * This avoids repeating the same file I/O when several CLASS instances are
+ * initialized in one process (for example, during parameter inference). */
+static double * cached_chiz_table = NULL;
+static int cached_chiz_size = 0;
+static int cached_dep_size = 0;
+static char cached_chi_z_file_path[_LINE_LENGTH_MAX_] = "";
+
 /**
  * Initialize injection structure.
  *
@@ -1231,6 +1239,33 @@ int injection_read_chi_z_from_file(struct precision* ppr,
   char * left;
   int headlines = 0;
   int index_z,index_dep;
+  int cache_hit = _FALSE_;
+  double * new_cached_chiz_table;
+
+  FileName full_path;
+  class_sprintf(full_path,"%s%s",ppr->base_path,chi_z_file);
+
+  /* The cached allocation can be replaced by another thread on a miss, so the
+   * lookup and copy must happen in the same critical section. */
+  #pragma omp critical (injection_chiz_cache)
+  {
+    if ((cached_chiz_table != NULL) &&
+        (strcmp(cached_chi_z_file_path,full_path) == 0) &&
+        (cached_dep_size == pin->dep_size)) {
+      pin->chiz_size = cached_chiz_size;
+      pin->chiz_table = malloc((2*pin->dep_size+1)*pin->chiz_size*sizeof(double));
+      if (pin->chiz_table != NULL) {
+        memcpy(pin->chiz_table,
+               cached_chiz_table,
+               (2*pin->dep_size+1)*pin->chiz_size*sizeof(double));
+        cache_hit = _TRUE_;
+      }
+    }
+  }
+
+  if (cache_hit == _TRUE_) {
+    return _SUCCESS_;
+  }
 
   pin->chiz_size = 0;
 
@@ -1238,9 +1273,6 @@ int injection_read_chi_z_from_file(struct precision* ppr,
    *    - The number of lines of the file
    *    - The columns (xe , chi_heat, chi_Lya, chi_H, chi_He, chi_lowE) where chi_i represents the
    *      branching ratio at redshift z into different injection/ionization channels i */
-  FileName full_path;
-  class_sprintf(full_path,"%s%s",ppr->base_path,chi_z_file);
-
   class_open(fA, full_path, "r", pin->error_message);
 
   while (fgets(line,_LINE_LENGTH_MAX_-1,fA) != NULL) {
@@ -1302,6 +1334,23 @@ int injection_read_chi_z_from_file(struct precision* ppr,
                             pin->error_message),
                pin->error_message,
                pin->error_message);
+  }
+
+  /* Publish a private copy only after the file has been read and splined
+   * successfully. Each injection structure owns its own chiz_table. */
+  new_cached_chiz_table = malloc((2*pin->dep_size+1)*pin->chiz_size*sizeof(double));
+  if (new_cached_chiz_table != NULL) {
+    memcpy(new_cached_chiz_table,
+           pin->chiz_table,
+           (2*pin->dep_size+1)*pin->chiz_size*sizeof(double));
+    #pragma omp critical (injection_chiz_cache)
+    {
+      free(cached_chiz_table);
+      cached_chiz_table = new_cached_chiz_table;
+      cached_chiz_size = pin->chiz_size;
+      cached_dep_size = pin->dep_size;
+      strcpy(cached_chi_z_file_path,full_path);
+    }
   }
 
   return _SUCCESS_;
